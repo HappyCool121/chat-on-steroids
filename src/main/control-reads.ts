@@ -7,6 +7,7 @@ import type {
   ControlApiInputs,
   ControlApiLive,
   ControlApiLog,
+  ControlApiMessageText,
   ControlApiModels,
   ControlApiSession,
   ControlApiSessionDetail,
@@ -27,6 +28,8 @@ import { redactSecretText } from './redaction.js';
 import { deliveryProof, listInputs } from './session/input.js';
 import type { InputEntry } from './session/input.js';
 import { readSession, readSessionEvents, readSessionList, sessionListCursorSchema } from './session/read-model.js';
+import { fullText } from './session/markdown-export.js';
+import { readEvents } from './session/store.js';
 
 /**
  * The read routes of the local control API: sessions, their events, the input outbox, agents
@@ -53,6 +56,8 @@ const SUMMARY_CAP = 300;
 const CHANGES_CAP = 20;
 const CHANGE_PATH_CAP = 200;
 const MAX_EVENTS = 100;
+/** The whole-text route returns far more than an event, but still a bounded answer. */
+const MESSAGE_TEXT_CAP = 1_000_000;
 /** A chat holds a handful of waits at once; the cap only bounds what a bad owner could hand over. */
 const MAX_RECOVERY = 10;
 
@@ -392,6 +397,33 @@ async function sessionEvents(id: string, params: URLSearchParams): Promise<Contr
   });
 }
 
+/**
+ * One assistant message's whole text. The event routes cut text to `TEXT_CAP` so a page stays
+ * small; a caller that shows an answer reads it whole here. The newest revision is used, its
+ * overflow copy is read back the way Markdown export reads it, and it is redacted, then cut at
+ * `MESSAGE_TEXT_CAP`. Only assistant messages: a user message is published as the user wrote it
+ * by the event routes, and tool output keeps its own smaller cap.
+ */
+async function messageText(id: string, encodedMessageId: string, params: URLSearchParams): Promise<ControlApiMessageText> {
+  parseQuery(params, {});
+  let messageId: string;
+  try {
+    messageId = decodeURIComponent(encodedMessageId);
+  } catch {
+    throw new RequestError(400, 'invalid_target');
+  }
+  if (!messageId || messageId.length > 512) throw new RequestError(404, 'message_not_found');
+  return heavy(async () => {
+    if (!(await readSession(id))) throw new RequestError(404, 'session_not_found');
+    const events = await readEvents(id, { kinds: ['assistant_message'] });
+    const event = events.filter((row) => row.kind === 'assistant_message' && row.messageId === messageId).at(-1);
+    if (!event || event.kind !== 'assistant_message') throw new RequestError(404, 'message_not_found');
+    const whole = await fullText(id, event.message, event.renderedHtml);
+    const { text, clipped } = clip(redactSecretText(whole), MESSAGE_TEXT_CAP);
+    return { messageId, turnId: event.turnId ?? null, final: event.final, text, chars: whole.length, truncated: clipped };
+  });
+}
+
 /** How many events one read of a stream fetches; a longer backlog takes several reads. */
 export const STREAM_PAGE = MAX_EVENTS;
 
@@ -539,6 +571,8 @@ function activityLog(params: URLSearchParams): ControlApiLog {
 // ---------------------------------------------------------------- routes
 
 const SESSION_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})(\/events)?$/;
+/** A message id is ChatGPT's or a tuple of them; it travels percent-encoded in one segment. */
+const MESSAGE_TEXT_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/messages\/([^/]{1,1024})\/text$/;
 
 /**
  * Undefined when the path is not one of these routes. Ids are generated lowercase, and a
@@ -562,5 +596,7 @@ export async function serveRead(route: string, params: URLSearchParams): Promise
   }
   const session = SESSION_ROUTE.exec(route);
   if (session) return session[2] ? sessionEvents(session[1]!, params) : sessionDetail(session[1]!, params);
+  const message = MESSAGE_TEXT_ROUTE.exec(route);
+  if (message) return messageText(message[1]!, message[2]!, params);
   return undefined;
 }

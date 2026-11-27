@@ -29,7 +29,7 @@ vi.mock('electron', () => ({
 const { initConfigPath } = await import('../src/main/config.js');
 const { initSecretsPath } = await import('../src/main/secrets.js');
 const { initDurableStore, flushDurable } = await import('../src/main/durable.js');
-const { appendEvent, createSession, initSessionStore, resetSessionStoreForTests, upsertMessageEvent } = await import('../src/main/session/store.js');
+const { appendEvent, createSession, initSessionStore, resetSessionStoreForTests, upsertMessageEvent, writeOverflowText } = await import('../src/main/session/store.js');
 const { cancelInput, deliveryProof, enqueueInput } = await import('../src/main/session/input.js');
 const { logInfo, logWarn, logError } = await import('../src/main/logger.js');
 const { redactSecretText } = await import('../src/main/redaction.js');
@@ -130,7 +130,7 @@ describe('read routes', () => {
   it('are listed by health and need the token like every other route', async () => {
     const health = await call('/v1/health');
     expect(health.body.routes).toEqual([
-      '/v1/health', '/v1/status', '/v1/sessions', '/v1/sessions/{id}', '/v1/sessions/{id}/events', '/v1/sessions/{id}/events/stream', '/v1/inputs', '/v1/agents', '/v1/workers/{ownerId}', '/v1/workers/{ownerId}/reports', '/v1/log', '/v1/models'
+      '/v1/health', '/v1/status', '/v1/sessions', '/v1/sessions/{id}', '/v1/sessions/{id}/events', '/v1/sessions/{id}/events/stream', '/v1/sessions/{id}/messages/{messageId}/text', '/v1/inputs', '/v1/agents', '/v1/workers/{ownerId}', '/v1/workers/{ownerId}/reports', '/v1/log', '/v1/models'
     ]);
     for (const route of ['/v1/sessions', `/v1/sessions/${sessionId}`, `/v1/sessions/${sessionId}/events`, '/v1/inputs', '/v1/agents', '/v1/log', '/v1/models']) {
       expect((await call(route, {})).status).toBe(401);
@@ -206,6 +206,47 @@ describe('read routes', () => {
     expect(settled.some((result) => result.status === 'fulfilled')).toBe(true);
     // The count is released, so the next read goes through.
     expect((await call(`/v1/sessions/${sessionId}/events`)).status).toBe(200);
+  });
+});
+
+describe('message text', () => {
+  const textRoute = (session: string, messageId: string) => `/v1/sessions/${session}/messages/${encodeURIComponent(messageId)}/text`;
+
+  it('returns an answer whole, where the event routes cut it, from its newest revision', async () => {
+    expect((await call(textRoute(sessionId, 'm1'), {})).status).toBe(401);
+    const { status, body } = await call(textRoute(sessionId, 'm1'));
+    expect(status).toBe(200);
+    expect(body).toEqual({ messageId: 'm1', turnId: null, final: true, text: 'x'.repeat(9_000), chars: 9_000, truncated: false });
+  });
+
+  it('reads back an answer the log holds only the start of, with credentials masked', async () => {
+    const session = await createSession({ title: 'Long answer' });
+    const whole = `${'y'.repeat(300_000)} ${apiKey}`;
+    const assetId = await writeOverflowText(session.id, whole);
+    expect(assetId).toBeTruthy();
+    const messageId = 'turn-exchange:a|b';
+    await upsertMessageEvent(session.id, {
+      kind: 'assistant_message', source: 'extension', time: 10, messageId, turnId: 'turn-9', final: true,
+      message: { text: `${'y'.repeat(256_000)}\n…[more characters stored in full]`, truncated: true, chars: whole.length, assetId: assetId! }
+    });
+    const { status, body } = await call(textRoute(session.id, messageId));
+    expect(status).toBe(200);
+    expect(body).toMatchObject({ messageId, turnId: 'turn-9', final: true, chars: whole.length, truncated: false });
+    expect(body.text.startsWith('y'.repeat(300_000))).toBe(true);
+    expect(body.text).toContain('[redacted]');
+    expect(JSON.stringify(body)).not.toContain(apiKey);
+    // The event routes still cut the same message.
+    const events = await call(`/v1/sessions/${session.id}/events`);
+    expect(events.body.events[0].message).toMatchObject({ chars: whole.length, truncated: true });
+    expect(events.body.events[0].message.text).toHaveLength(4_000);
+  });
+
+  it('answers 404 for an unknown session or message, and refuses parameters and broken ids', async () => {
+    expect((await call(textRoute('2026-01-01-deadbeef', 'm1'))).body.error).toBe('session_not_found');
+    expect((await call(textRoute(sessionId, 'nope'))).body.error).toBe('message_not_found');
+    expect((await call(`${textRoute(sessionId, 'm1')}?full=1`)).status).toBe(400);
+    expect((await call(`/v1/sessions/${sessionId}/messages/%E0%A4%A/text`)).body.error).toBe('invalid_target');
+    expect((await call(`/v1/sessions/${sessionId}/messages/m1`)).status).toBe(404);
   });
 });
 

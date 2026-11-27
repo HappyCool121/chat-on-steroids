@@ -16,6 +16,7 @@ export const CONTROL_API_ROUTES = [
   '/v1/sessions/{id}',
   '/v1/sessions/{id}/events',
   '/v1/sessions/{id}/events/stream',
+  '/v1/sessions/{id}/messages/{messageId}/text',
   '/v1/inputs',
   '/v1/agents',
   '/v1/workers/{ownerId}',
@@ -291,6 +292,22 @@ export interface ControlApiEvents {
    * nothing, leaves it where it was.
    */
   nextFrom: number;
+}
+
+/**
+ * One assistant message's whole text, which the event routes cut to a fixed size: the newest
+ * revision, recovered from its overflow copy when the log holds only the start, as Markdown
+ * export reads it. Known credential shapes are masked like every other text.
+ */
+export interface ControlApiMessageText {
+  messageId: string;
+  turnId: string | null;
+  final: boolean;
+  text: string;
+  /** Length of the recovered text before any cut. */
+  chars: number;
+  /** True only when the text exceeded the route's own ceiling and was cut there. */
+  truncated: boolean;
 }
 
 export interface ControlApiInput {

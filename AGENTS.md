@@ -6368,8 +6368,14 @@ Local and public URLs, tunnel ids and plugin sources/config never appear; free t
 one per read, cleared when the request is answered.
 
 The read routes (`control-reads.ts`) are `GET /v1/sessions`, `/v1/sessions/{id}`,
-`/v1/sessions/{id}/events`, `/v1/inputs`, `/v1/agents`, `/v1/log` and `/v1/models` (the saved
-model catalog; reading it never starts discovery). Each asks the owner that
+`/v1/sessions/{id}/events`, `/v1/sessions/{id}/messages/{messageId}/text`, `/v1/inputs`,
+`/v1/agents`, `/v1/log` and `/v1/models` (the saved model catalog; reading it never starts
+discovery). The message text route returns one assistant message whole, where the event routes
+cut it to 4,000 characters: its newest revision, its overflow copy read back through
+`session/markdown-export.ts` `fullText` as Markdown export reads it, redacted, then cut at
+1,000,000 characters (`truncated` says so). The message id is percent-encoded in its one path
+segment; a user message, tool output or unknown id is 404 `message_not_found`. It is a journal
+read under the same heavy-read limit and deadline. Each asks the owner that
 already feeds the renderer (`session/read-model.ts`, `listInputs`, `swarmState`, `getLog`, `getChatModels`) and
 projects the answer through an allowlist, so a field an owner grows later stays private until
 it is named there. `/v1/agents` mirrors the broker's `retainedHistory` boolean so a watcher can
