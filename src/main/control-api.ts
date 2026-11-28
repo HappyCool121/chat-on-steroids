@@ -59,6 +59,8 @@ const RATE_LIMIT = 600;
 const ACTION_RATE_LIMIT = 30;
 /** A message is at most 64,000 characters, which is 384,000 bytes when every one is escaped as \u00XX. */
 const MAX_BODY_BYTES = 512 * 1024;
+/** An image to stage is at most 12 MB, which is 16 MiB as base64, plus its name and the JSON around it. */
+const MAX_ATTACHMENT_BODY_BYTES = 17 * 1024 * 1024;
 /** Actions waiting for their turn, counting the one running. Beyond that, a caller is told to wait. */
 const MAX_PENDING_ACTIONS = 4;
 /** How long a caller gets to deliver the body it announced, and how long an action may take. */
@@ -248,7 +250,7 @@ function refuseActions(res: http.ServerResponse): void {
 }
 
 /** The declared body, or null when the caller went away. Refuses what it will not read. */
-function readBody(req: http.IncomingMessage, res: http.ServerResponse): Promise<Buffer | null> {
+function readBody(req: http.IncomingMessage, res: http.ServerResponse, limit: number): Promise<Buffer | null> {
   const declared = req.headers['content-length'];
   if (req.headers['transfer-encoding'] !== undefined || req.headers['content-encoding'] !== undefined) {
     reply(res, 400, { error: 'invalid_framing' }, { connection: 'close' });
@@ -261,7 +263,7 @@ function readBody(req: http.IncomingMessage, res: http.ServerResponse): Promise<
   const length = declared === undefined ? 0 : Number(declared);
   // Refused from the declared length, before a byte is read. A client that keeps uploading a
   // large body without reading the answer can see its connection reset instead of this status.
-  if (length > MAX_BODY_BYTES) {
+  if (length > limit) {
     reply(res, 413, { error: 'body_too_large' }, { connection: 'close' });
     return Promise.resolve(null);
   }
@@ -335,7 +337,7 @@ function runAction<T>(work: () => Promise<T>): Promise<T> {
 async function handleAction(req: http.IncomingMessage, res: http.ServerResponse, route: string, url: URL): Promise<void> {
   if (actionRateLimited()) return reply(res, 429, { error: 'rate_limited' }, { 'retry-after': '60' });
   if (url.search !== '') return reply(res, 400, { error: 'invalid_query', detail: 'actions take no query string' });
-  const raw = await readBody(req, res);
+  const raw = await readBody(req, res, route === '/v1/attachments' ? MAX_ATTACHMENT_BODY_BYTES : MAX_BODY_BYTES);
   if (raw === null) return;
   let body: unknown;
   if (raw.length > 0) {

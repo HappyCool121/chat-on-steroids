@@ -8,6 +8,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import sharp from 'sharp';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionControlsView } from '../src/main/bridge.js';
 import type { ToolCallRecord } from '../src/shared/session.js';
@@ -230,6 +231,7 @@ describe('with actions switched off', () => {
         await post('/v1/inputs/ffffffff-ffff-4fff-8fff-ffffffffffff/cancel', { anything: 1 }),
         await post('/v1/inputs/not-even-an-id/cancel'),
         await post('/v1/sessions/' + chatSession + '/stop', { turnId: 'turn-1' }),
+        await post('/v1/attachments', { name: 'photo.png', data: 'AAAA' }),
         // Announces far more body than it sends, and names no content type.
         await call('POST', '/v1/inputs', { body: '{}', headers: { 'content-length': '5000000', 'content-type': '' } }),
         await call('POST', '/v1/inputs', { body: 'not json', headers: { 'content-type': 'text/plain' } })
@@ -255,7 +257,7 @@ describe('with actions switched off', () => {
     expect(refused.status).toBe(403);
     expect(refused.continued).toBe(false);
     expect((await call('GET', '/v1/inputs')).status).toBe(200);
-    expect((await call('GET', '/v1/health')).body.actions).toEqual({ enabled: false, routes: ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel', 'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack', 'POST /v1/sessions/{id}/stop'] });
+    expect((await call('GET', '/v1/health')).body.actions).toEqual({ enabled: false, routes: ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel', 'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack', 'POST /v1/sessions/{id}/stop', 'POST /v1/attachments'] });
   });
 
   it('follows the switch on the next request without restarting the listener', async () => {
@@ -290,6 +292,9 @@ describe('who may call', () => {
     expect(get.headers.allow).toBe('POST');
     expect((await call('POST', '/v1/status', { body: '{}' })).headers.allow).toBe('GET');
     expect((await call('DELETE', '/v1/inputs/' + randomUUID() + '/cancel')).headers.allow).toBe('POST');
+    const staging = await call('GET', '/v1/attachments');
+    expect(staging.status).toBe(405);
+    expect(staging.headers.allow).toBe('POST');
   });
 });
 
@@ -1136,6 +1141,89 @@ describe('what a message row proves', () => {
     const listed = new Map((await call('GET', '/v1/inputs')).body.inputs.map((entry: { id: string }) => [entry.id, entry]));
     expect(listed.get(recovery.id)).toMatchObject({ automatic: true, state: 'failed', delivery: 'not_sent' });
     expect(listed.get(typed.id)).toMatchObject({ automatic: false });
+  });
+});
+
+describe('attaching images', () => {
+  const png = () => sharp({ create: { width: 8, height: 6, channels: 3, background: '#c0392b' } }).png().toBuffer();
+  const staged = () => path.join(dir, 'input-attachments');
+  const stage = async (name = 'image-1.png', bytes?: Buffer) =>
+    post('/v1/attachments', { name, data: (bytes ?? await png()).toString('base64') });
+
+  it('stages an image through the composer staging and names it by id', async () => {
+    const bytes = await png();
+    const reply = await stage('image-1.png', bytes);
+    expect(reply.status).toBe(201);
+    expect(reply.body.attachment).toEqual({ id: expect.any(String), name: 'image-1.png', size: bytes.length, mimeType: 'image/png' });
+    const { id } = reply.body.attachment;
+    expect(await fs.readFile(path.join(staged(), id))).toEqual(bytes);
+    const stored = JSON.parse(await fs.readFile(path.join(staged(), id + '.json'), 'utf8'));
+    expect(stored).toMatchObject({ id, name: 'image-1.png', size: bytes.length, mimeType: 'image/png' });
+    // A JPEG is told apart by its extension, as a pasted file is.
+    expect((await stage('scan.JPG')).body.attachment.mimeType).toBe('image/jpeg');
+    expect(await outbox()).toEqual([]);
+  });
+
+  it('refuses what is not an image, a name that is a path, bad base64 and an image over 12 MB', async () => {
+    const data = (await png()).toString('base64');
+    for (const name of ['notes.txt', 'report.pdf', 'image', '../image.png', 'a/b.png', '']) {
+      const reply = await post('/v1/attachments', { name, data });
+      expect(reply.status, name).toBe(400);
+      expect(reply.body.error, name).toBe('unsupported_attachment');
+    }
+    for (const body of [{ name: 'a.png' }, { name: 'a.png', data: 'not base64!' }, { name: 'a.png', data, preview: 'x' }]) {
+      expect((await post('/v1/attachments', body)).body.error).toBe('invalid_body');
+    }
+    const large = await post('/v1/attachments', { name: 'large.png', data: Buffer.alloc(12 * 1024 * 1024 + 3).toString('base64') });
+    expect(large.status).toBe(413);
+    expect(large.body.error).toBe('attachment_too_large');
+    const huge = await call('POST', '/v1/attachments', { body: '{}', headers: { 'content-length': String(18 * 1024 * 1024) } });
+    expect(huge.status).toBe(413);
+    // The larger limit is this route's alone.
+    expect((await call('POST', '/v1/inputs', { body: '{}', headers: { 'content-length': String(600 * 1024) } })).status).toBe(413);
+    const left = (await fs.readdir(staged()).catch(() => [] as string[]));
+    for (const name of left) expect(name.endsWith('.json') || /^[0-9a-f-]{36}$/.test(name)).toBe(true);
+  });
+
+  it('never prunes: expired files wait for the composer, which knows what its drafts hold', async () => {
+    const old = (await stage('old.png')).body.attachment.id as string;
+    const day = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    await fs.utimes(path.join(staged(), old), day, day);
+    expect((await stage('new.png')).status).toBe(201);
+    expect(await fs.readFile(path.join(staged(), old + '.json'), 'utf8')).toContain(old);
+  });
+
+  it('sends staged images with a message, as files the browser uploads with it', async () => {
+    const first = (await stage('image-1.png')).body.attachment;
+    const second = (await stage('image-2.png')).body.attachment;
+    const body = sendBody({ text: 'What do these show?', attachmentIds: [first.id, second.id] });
+    const reply = await post('/v1/inputs', body);
+    expect(reply.status).toBe(202);
+    expect(reply.body.input).toMatchObject({ id: body.id, attachments: 2, images: 0 });
+    const admitted = (await outbox()).find((entry) => entry.id === body.id)!;
+    expect(admitted.attachments).toEqual([expect.objectContaining(first), expect.objectContaining(second)]);
+    expect(admitted.attachmentDelivery).toBeUndefined();
+    expect(admitted.transportIntent).toBe('browser');
+
+    // The same images make a replay; others, or none, are a different message.
+    const again = await post('/v1/inputs', body);
+    expect(again.status).toBe(200);
+    expect(again.body.replayed).toBe(true);
+    for (const attachmentIds of [[first.id], [second.id, first.id], undefined]) {
+      const conflict = await post('/v1/inputs', { ...body, attachmentIds });
+      expect(conflict.body.error).toBe('id_conflict');
+    }
+  });
+
+  it('refuses an image that was never staged, one named twice and more than 20, before admitting anything', async () => {
+    const missing = await post('/v1/inputs', sendBody({ attachmentIds: [randomUUID()] }));
+    expect(missing.status).toBe(409);
+    expect(missing.body.error).toBe('attachment_missing');
+    const id = (await stage()).body.attachment.id;
+    for (const attachmentIds of [[], [id, id], Array.from({ length: 21 }, () => randomUUID()), ['not-a-uuid']]) {
+      expect((await post('/v1/inputs', sendBody({ attachmentIds }))).body.error).toBe('invalid_body');
+    }
+    expect(await outbox()).toEqual([]);
   });
 });
 

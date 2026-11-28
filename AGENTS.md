@@ -245,7 +245,7 @@ Paths in this section are repository-relative. Most mechanisms have `main`, `sha
 | App shell | `src/main/index.ts`, `window-lifecycle.ts`, `window-layout.ts`, `window-icon.ts`, `tray-image.ts`, `shutdown.ts`: bootstrap, activation, geometry, tray and bounded exit. |
 | Config/security | `src/main/config.ts`, `platform.ts`, `secrets.ts`, `sandbox.ts`, `redaction.ts`; `src/shared/types.ts`, `capabilities.ts`: permission and host projection, secrets, approved paths. |
 | Publication | `src/main/connection.ts`, `mcp/server.ts`, `mcp/surfaces.ts`, `tunnel/{index,health,locate}.ts`, `diagnostics.ts`: endpoint/tunnel generation and truthful status. |
-| Local control API | `src/main/control-api.ts`, `src/main/control-reads.ts`, `src/main/control-actions.ts`, `src/shared/control-api.ts`: opt-in loopback listener, per-launch token, allowlisted read-only projections of other owners, and (behind `controlApi.allowActions`) send and cancel through the outbox and Stop through `stopSessionTurn`. Owns no fact. The session list and event page it serves come from `session/read-model.ts`, the same functions the renderer's IPC handlers call. |
+| Local control API | `src/main/control-api.ts`, `src/main/control-reads.ts`, `src/main/control-actions.ts`, `src/shared/control-api.ts`: opt-in loopback listener, per-launch token, allowlisted read-only projections of other owners, and (behind `controlApi.allowActions`) send, image staging through `input-attachments.ts` and cancel through the outbox, and Stop through `stopSessionTurn`. Owns no fact. The session list and event page it serves come from `session/read-model.ts`, the same functions the renderer's IPC handlers call. |
 | Send check (#1794) | `src/main/send-check.ts`, `src/shared/send-check.ts`; gates in `bridge.ts` (`/input/claim`, `/commands/redeem`), `goal.ts` (`sendCheckAllows`), `session/finish.ts`, `mcp/tools-core.ts` (agents `message`) |
 | Tool dispatch | `src/main/mcp/{tools,kernel,inbound,call-context,tool-declarations}.ts`, `tools-core.ts`, `tools-desktop.ts`, `tools-plugins.ts`: declarations, exact caller, live guards and evidence. |
 | Code composition | `src/main/mcp/code-mode-{tool,runtime,worker}.ts`: surface-scoped `exec`, QuickJS admission, limits and explicit emissions. |
@@ -2234,6 +2234,9 @@ reject an upload. Staging has a 2 GiB quota, serialized pruning/admission, and p
 retained bytes. A failed multi-file staging batch removes its own completed originals and metadata
 under the staging lock, never earlier drafts/outbox members; failed rollback removals are logged.
 Thumbnails do not modify originals or prove provider upload success.
+The control API's `POST /v1/attachments` stages images through the same `stageInputAttachments`
+but never prunes: it keeps every expired file, because only the composer's staging knows which ids
+the person's drafts still hold. Its orphans go at the composer's next prune.
 Image clipboard data and file drops anywhere in the window target the currently visible chat
 draft; the Folders card keeps its explicit folder-drop owner, and ordinary text paste/drop keeps
 its native editor behavior. Async import results carry both the draft key and its replacement
@@ -6449,7 +6452,8 @@ is the message id, as for the composer's New chat, so a retry of an id whose row
 before the first send is proven (#2247, #2248); an optional `model` and `reasoningEffort`, always
 together, must resolve in the saved catalog to an entry offering that effort and are filed under its
 id, else 409 `models_unknown`, `model_unknown` or `effort_unavailable`; without them the row keeps
-null and ChatGPT its own selection), `POST /v1/inputs/{id}/cancel`, and
+null and ChatGPT its own selection; optional `attachmentIds` name images staged by
+`POST /v1/attachments`), `POST /v1/attachments` (stage one image for a send), `POST /v1/inputs/{id}/cancel`, and
 `POST /v1/sessions/{id}/stop` with `{ "turnId" }` from `live.activeTurnId`, which calls
 `stopSessionTurn` exactly as the Stop button does (Goal/Loop off, a 202 with the chat's `live`,
 409 `turn_not_running` when that answer is no longer running; the recorded `turn_end` is the proof
@@ -6464,7 +6468,7 @@ with `Connection: close`, never invites a body with `100 Continue`, and changes 
 that keeps uploading a large body without reading the answer may see its connection reset instead
 of that status; the request was still refused. A target that is not plain origin-form (a backslash,
 a leading `//`) is a 400 `invalid_target` for every method. With the switch on, a body needs
-`application/json`, a numeric `Content-Length` within 512 KiB (no `Transfer-Encoding` or
+`application/json`, a numeric `Content-Length` within 512 KiB, or 17 MiB for `POST /v1/attachments` (no `Transfer-Encoding` or
 `Content-Encoding`), delivery within 5 s, and valid UTF-8 and JSON; an empty body is allowed where
 none is needed (cancel). Actions run one at a time under their own 30-per-minute limit that
 refused requests do not spend, with at most four waiting (503 `busy` beyond that). One that outlives
@@ -6472,8 +6476,9 @@ refused requests do not spend, with at most four waiting (503 `busy` beyond that
 running, it may still finish, so a caller reads `GET /v1/inputs` before repeating it.
 
 There is no new send path. A send builds the same `InputArgs` the composer builds for an ordinary
-message (`mode:'auto'`, no model or effort, no attachments, no stages, no automation; the caller
-supplies only `id`, `sessionId`, `text` up to 64,000 characters, and `interrupt`) and calls
+message (`mode:'auto'`, no stages, no automation; the caller supplies only `id`, `sessionId` or a
+new chat's `projectId`, `text` up to 64,000 characters, `interrupt`, a `model` with its
+`reasoningEffort`, and `attachmentIds`) and calls
 `sendDesktopInput`, which also connects the app and opens the chat in the browser, exactly as a
 send from the composer does. The message can therefore reach ChatGPT, and a model that reads it
 can act under the capabilities the user has granted. A row sent this way is `automatic:false`,
@@ -6482,7 +6487,12 @@ and a send into an answer being written needs `interrupt:true`; because the outb
 decides that itself when it admits the row, a row it marked as interrupting after the caller's check
 is withdrawn and refused. The caller's lowercase UUID is the outbox id: a repeat returns the
 existing row (200, `replayed:true`) and never reaches `enqueueInput`, and the same id with a
-different session or text is a 409. Replay lasts as long as the outbox keeps the row, which is the
+different session, text, model or attachments is a 409. `attachmentIds` names up to 20 images
+staged by `POST /v1/attachments` (`{ name, data }`: a PNG, JPEG, WebP or GIF named with its
+extension, as base64 of at most 12 MB; 201 `{ attachment: { id, name, size, mimeType } }`). The
+send reads their staged metadata under the staging lock and passes them as `attachments`, so the
+browser uploads them with the message as the composer's attached files are, never as a tool
+injection; an id that was never staged or has been pruned is 409 `attachment_missing`. Replay lasts as long as the outbox keeps the row, which is the
 last 50 terminal rows and at most 2 MB, so a caller uses a new UUID for each message. A chat takes
 one message at a time (409 `busy`). The reply is admission, not delivery (202); delivery is read
 from `GET /v1/inputs`, where `delivery` comes from `deliveryProof` in `session/input.ts`, the one

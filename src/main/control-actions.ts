@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { serveWorkerAction } from './control-workers.js';
 import { resolveChatModel } from '../shared/chat-models.js';
-import type { ControlApiCancelResult, ControlApiSendResult, ControlApiStopResult } from '../shared/control-api.js';
+import type { ControlApiAttachResult, ControlApiCancelResult, ControlApiSendResult, ControlApiStopResult } from '../shared/control-api.js';
 import { REASONING_EFFORTS } from '../shared/session.js';
 import type { ReasoningEffort } from '../shared/session.js';
 import { getChatModels } from './chat-models.js';
@@ -11,15 +11,17 @@ import { getConfig } from './config.js';
 import { projectInput, projectLive, RequestError } from './control-reads.js';
 import { logInfo } from './logger.js';
 import { deliveryProof, listInputs, sessionInputPolicy } from './session/input.js';
+import { stageInputAttachments, stagedInputAttachments } from './session/input-attachments.js';
 import type { InputArgs, InputEntry } from './session/input.js';
+import type { InputAttachment } from '../shared/input.js';
 import { getProject } from './projects.js';
 import { readSession } from './session/read-model.js';
 import { cancelDesktopInput, sendDesktopInput } from './session/start-input.js';
 
 /**
  * The action routes of the local control API: send a message to an existing chat or start a new
- * chat with it, cancel one that has not been handed over, stop the answer a chat is writing, or
- * delegate to the existing worker broker.
+ * chat with it, stage an image for such a message, cancel one that has not been handed over, stop
+ * the answer a chat is writing, or delegate to the existing worker broker.
  *
  * There is no new send path. A message goes through `sendDesktopInput`, the same entry the
  * composer uses, and is cancelled through `cancelDesktopInput`. Stop goes through
@@ -42,6 +44,13 @@ export function actionsAllowed(): boolean {
 /** A message may be shorter than the app's own ceiling; the byte envelope is checked at claim time. */
 const MAX_TEXT = 64_000;
 
+/** The outbox takes up to 20 files per message. */
+const MAX_MESSAGE_ATTACHMENTS = 20;
+/** The largest image the composer takes from the clipboard, and the largest it makes a preview of. */
+const MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024;
+/** Images only: what a caller can attach is what the composer's paste would make of a picture. */
+const ATTACHMENT_NAME = /^[^/\\\0]{1,250}\.(png|jpe?g|webp|gif)$/i;
+
 /** Ids are generated lowercase; another casing would name a second row for the same message. */
 const lowerUuid = z.string().uuid().refine((value) => value === value.toLowerCase(), 'id must be lowercase');
 
@@ -57,11 +66,23 @@ const sendBody = z
     interrupt: z.boolean().optional(),
     // A model and one of its thinking levels from GET /v1/models, always together, as the composer sends them.
     model: z.string().min(1).max(80).optional(),
-    reasoningEffort: z.enum(REASONING_EFFORTS).optional()
+    reasoningEffort: z.enum(REASONING_EFFORTS).optional(),
+    // Images staged by POST /v1/attachments. They are uploaded into the chat with the message, as
+    // the composer's attached files are.
+    attachmentIds: z.array(lowerUuid).min(1).max(MAX_MESSAGE_ATTACHMENTS)
+      .refine((ids) => new Set(ids).size === ids.length, 'an attachment is named twice').optional()
   })
   .strict()
   .refine((body) => body.sessionId === undefined || body.projectId === undefined, { path: ['projectId'], message: 'a project belongs to a new chat' })
   .refine((body) => (body.model === undefined) === (body.reasoningEffort === undefined), { path: ['reasoningEffort'], message: 'model and reasoningEffort go together' });
+
+const attachBody = z
+  .object({
+    name: z.string(),
+    // The image's bytes as standard base64. The listener's body limit bounds its length.
+    data: z.string().min(1).regex(/^[A-Za-z0-9+/]+={0,2}$/)
+  })
+  .strict();
 
 const cancelBody = z.object({}).strict();
 
@@ -73,7 +94,7 @@ const STOP_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/stop$/;
 
 /** Every path an action can arrive on, whatever the id, so one gate can refuse them all alike. */
 export function isActionPath(route: string): boolean {
-  return route === '/v1/inputs' || /^\/v1\/inputs\/[^/]+\/cancel$/.test(route) || /^\/v1\/workers\/[^/]+\/(spawn|message|ack)$/.test(route) ||
+  return route === '/v1/inputs' || route === '/v1/attachments' || /^\/v1\/inputs\/[^/]+\/cancel$/.test(route) || /^\/v1\/workers\/[^/]+\/(spawn|message|ack)$/.test(route) ||
     /^\/v1\/sessions\/[^/]+\/stop$/.test(route);
 }
 
@@ -104,6 +125,8 @@ function refusal(error: unknown): RequestError | null {
   if (message === 'Unblock this conversation before sending') return new RequestError(409, 'chat_blocked');
   if (message === 'This recording has no ChatGPT conversation') return new RequestError(409, 'no_chat');
   if (message === 'The message queue is full') return new RequestError(503, 'queue_full');
+  if (message === 'Attachment is missing or changed; attach it again') return new RequestError(409, 'attachment_missing', 'stage it again with POST /v1/attachments');
+  if (message === 'Attachment storage is full; finish or remove pending messages first') return new RequestError(507, 'attachment_storage_full');
   if (error instanceof z.ZodError) return new RequestError(400, 'invalid_body');
   return null;
 }
@@ -142,7 +165,8 @@ async function send(rawBody: unknown): Promise<ActionReply> {
   if (existing) {
     // A new chat's first message is filed under its own id.
     if (existing.purpose === 'decision' || existing.sessionId !== (body.sessionId ?? body.id) || existing.text !== text ||
-        existing.model !== selection.model || existing.reasoningEffort !== selection.reasoningEffort) {
+        existing.model !== selection.model || existing.reasoningEffort !== selection.reasoningEffort ||
+        (existing.attachments ?? []).map((file) => file.id).join() !== (body.attachmentIds ?? []).join()) {
       throw new RequestError(409, 'id_conflict', 'this id belongs to a different message');
     }
     const replay: ControlApiSendResult = { input: projectInput(existing), replayed: true };
@@ -179,6 +203,12 @@ async function send(rawBody: unknown): Promise<ActionReply> {
     }
   }
 
+  let attachments: InputAttachment[] | undefined;
+  try {
+    attachments = body.attachmentIds ? await stagedInputAttachments(body.attachmentIds) : undefined;
+  } catch (error) {
+    throw refusal(error) ?? error;
+  }
   const input: InputArgs = {
     id: body.id,
     // The outbox opens a chat for a message without a session, exactly as the composer's New chat does.
@@ -188,6 +218,8 @@ async function send(rawBody: unknown): Promise<ActionReply> {
     mode: 'auto',
     dueAt: Date.now(),
     ...selection,
+    // Uploaded by the browser with the message, never injected into a running answer.
+    ...(attachments ? { attachments } : {}),
     authoredSource: 'text'
   };
   // The switch can flip while the lookups above run; this is the last point before the outbox.
@@ -208,6 +240,28 @@ async function send(rawBody: unknown): Promise<ActionReply> {
   // Admitted, not delivered: the row is durable, and delivery is read from GET /v1/inputs.
   const reply: ControlApiSendResult = { input: projectInput(row), replayed: false };
   return { status: 202, body: reply };
+}
+
+/**
+ * Stages one image for a later send, through the composer's own staging. It never prunes: only the
+ * composer's staging knows which files the person's drafts still hold, so expired files wait for it.
+ */
+async function attach(rawBody: unknown): Promise<ActionReply> {
+  const body = parse(attachBody, rawBody);
+  if (!ATTACHMENT_NAME.test(body.name)) throw new RequestError(400, 'unsupported_attachment', 'attach a PNG, JPEG, WebP or GIF image named with its extension');
+  const bytes = Buffer.from(body.data, 'base64');
+  if (bytes.byteLength > MAX_ATTACHMENT_BYTES) throw new RequestError(413, 'attachment_too_large', 'an image is at most 12 MB');
+  if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+  let staged;
+  try {
+    staged = await stageInputAttachments([{ name: body.name, bytes }], { has: () => true });
+  } catch (error) {
+    throw refusal(error) ?? error;
+  }
+  const { id, name, size, mimeType } = staged[0]!;
+  logInfo('control API: staged attachment ' + id + ' (' + mimeType + ', ' + size + ' bytes)');
+  const reply: ControlApiAttachResult = { attachment: { id, name, size, mimeType } };
+  return { status: 201, body: reply };
 }
 
 const notCancellable = (row: InputEntry, detail?: string): ActionReply => ({
@@ -283,6 +337,7 @@ export async function serveAction(method: string, route: string, body: unknown):
   });
   if (worker) return worker;
   if (route === '/v1/inputs') return send(body);
+  if (route === '/v1/attachments') return attach(body);
   const match = CANCEL_ROUTE.exec(route);
   if (match) return cancel(match[1]!, body);
   const stopMatch = STOP_ROUTE.exec(route);

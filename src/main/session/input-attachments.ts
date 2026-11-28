@@ -121,6 +121,15 @@ export function validateInputAttachments(attachments: InputAttachment[]): Promis
   staging = next.catch(() => undefined);
   return next;
 }
+/** The staged metadata of each id, read under the same lock as pruning, for a caller that names files by id. */
+export function stagedInputAttachments(ids: string[]): Promise<InputAttachment[]> {
+  const next = staging.then(() => Promise.all(ids.map(async (id) => {
+    try { return attachmentSchema.parse(JSON.parse(await fs.readFile(fileFor(id) + '.json', 'utf8'))); }
+    catch { throw new Error('Attachment is missing or changed; attach it again'); }
+  })));
+  staging = next.catch(() => undefined);
+  return next;
+}
 /** Resolve only validated staged membership, under the same lock as pruning. */
 export function normalizeInputAttachments(attachments: InputAttachment[]) {
   const next = staging.then(async () => {

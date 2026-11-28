@@ -31,7 +31,7 @@ export const CONTROL_API_ROUTES = [
  */
 export const CONTROL_API_ACTION_ROUTES = ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel',
   'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack',
-  'POST /v1/sessions/{id}/stop'] as const;
+  'POST /v1/sessions/{id}/stop', 'POST /v1/attachments'] as const;
 
 /** Written to `userData/control-api/endpoint.json` while the listener is up. */
 export interface ControlApiEndpoint {
@@ -401,6 +401,18 @@ export interface ControlApiSendResult {
   input: ControlApiInput;
   /** True when this id was already in the outbox, so nothing was sent again. */
   replayed: boolean;
+}
+
+/** An image staged by `POST /v1/attachments`, named by `attachmentIds` on a send. */
+export interface ControlApiAttachment {
+  id: string;
+  name: string;
+  size: number;
+  mimeType: string;
+}
+
+export interface ControlApiAttachResult {
+  attachment: ControlApiAttachment;
 }
 
 export interface ControlApiCancelResult {
